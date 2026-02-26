@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -33,6 +34,7 @@ DEFAULT_REPO = os.environ.get("DEFAULT_REPO_PATH", os.path.expanduser("~"))
 WHISPER_MODEL_NAME = os.environ.get("WHISPER_MODEL", "small")
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "claude")
 TASK_TIMEOUT = int(os.environ.get("TASK_TIMEOUT", "600"))
+PROGRESS_INTERVAL = int(os.environ.get("PROGRESS_INTERVAL", "10"))  # seconds between updates
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,6 +50,7 @@ log.info("Whisper ready.")
 # ── Per-user state ────────────────────────────────────────────────────
 user_repos: dict[int, str] = {}       # user_id -> repo path
 active_tasks: dict[int, bool] = {}    # user_id -> is_busy
+user_has_history: dict[int, bool] = {}  # user_id -> has previous conversation
 
 # ── Router ────────────────────────────────────────────────────────────
 router = Router()
@@ -71,7 +74,9 @@ async def cmd_start(msg: Message) -> None:
         "👋 <b>Voice Agent Bot</b>\n\n"
         "Отправь голосовое сообщение с описанием задачи — "
         "я транскрибирую его и передам Claude Code.\n\n"
+        "Каждое следующее сообщение продолжает контекст предыдущего.\n\n"
         "Команды:\n"
+        "/new — начать новый разговор (сбросить контекст)\n"
         "/setrepo &lt;path&gt; — указать рабочий репозиторий\n"
         "/repo — показать текущий репо\n"
         "/status — статус\n",
@@ -96,6 +101,15 @@ async def cmd_setrepo(msg: Message) -> None:
     user_repos[msg.from_user.id] = repo_path
     await msg.answer(f"✅ Репозиторий: <code>{html.escape(repo_path)}</code>",
                      parse_mode=ParseMode.HTML)
+
+
+# ── /new ──────────────────────────────────────────────────────────────
+@router.message(Command("new"))
+async def cmd_new(msg: Message) -> None:
+    if not is_allowed(msg.from_user.id):
+        return
+    user_has_history[msg.from_user.id] = False
+    await msg.answer("🆕 Контекст сброшен. Следующая задача начнётся с чистого листа.")
 
 
 # ── /repo ─────────────────────────────────────────────────────────────
@@ -156,25 +170,18 @@ async def handle_voice(msg: Message, bot: Bot) -> None:
 
     # 3. Run Claude Code
     repo = get_repo(user_id)
+    task_header = f"📝 <b>Задача:</b>\n<i>{html.escape(transcript)}</i>\n\n"
+    use_continue = user_has_history.get(user_id, False)
     active_tasks[user_id] = True
     try:
-        result = await run_claude(transcript, repo)
+        result = await run_claude(transcript, repo, status_msg, task_header,
+                                  continue_conversation=use_continue)
     finally:
         active_tasks[user_id] = False
+        user_has_history[user_id] = True
 
     # 4. Report result
-    # Telegram message limit is 4096 chars
-    header = f"📝 <b>Задача:</b>\n<i>{html.escape(transcript)}</i>\n\n"
-    if result["success"]:
-        body = f"✅ <b>Готово!</b>\n\n<pre>{html.escape(truncate(result['output'], 3400))}</pre>"
-    else:
-        body = f"❌ <b>Ошибка</b>\n\n<pre>{html.escape(truncate(result['output'], 3400))}</pre>"
-
-    response = header + body
-    if len(response) > 4096:
-        response = response[:4090] + "…</pre>"
-
-    await status_msg.edit_text(response, parse_mode=ParseMode.HTML)
+    await send_final_result(status_msg, task_header, result)
 
 
 # ── Text message as task ──────────────────────────────────────────────
@@ -189,26 +196,20 @@ async def handle_text(msg: Message) -> None:
         return
 
     transcript = msg.text.strip()
+    task_header = f"📝 <b>Задача:</b>\n<i>{html.escape(transcript)}</i>\n\n"
     status_msg = await msg.answer("🚀 Запускаю Claude Code…")
 
     repo = get_repo(user_id)
+    use_continue = user_has_history.get(user_id, False)
     active_tasks[user_id] = True
     try:
-        result = await run_claude(transcript, repo)
+        result = await run_claude(transcript, repo, status_msg, task_header,
+                                  continue_conversation=use_continue)
     finally:
         active_tasks[user_id] = False
+        user_has_history[user_id] = True
 
-    header = f"📝 <b>Задача:</b>\n<i>{html.escape(transcript)}</i>\n\n"
-    if result["success"]:
-        body = f"✅ <b>Готово!</b>\n\n<pre>{html.escape(truncate(result['output'], 3400))}</pre>"
-    else:
-        body = f"❌ <b>Ошибка</b>\n\n<pre>{html.escape(truncate(result['output'], 3400))}</pre>"
-
-    response = header + body
-    if len(response) > 4096:
-        response = response[:4090] + "…</pre>"
-
-    await status_msg.edit_text(response, parse_mode=ParseMode.HTML)
+    await send_final_result(status_msg, task_header, result)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────
@@ -222,15 +223,53 @@ def transcribe(audio_path: str) -> str:
     return text
 
 
-async def run_claude(task: str, repo_path: str) -> dict:
-    """Run claude -p '<task>' in the given repo directory."""
-    log.info(f"Claude task in {repo_path}: {task[:100]}…")
+async def send_final_result(status_msg: Message, header: str, result: dict) -> None:
+    """Send the final task result to Telegram."""
+    if result["success"]:
+        body = f"✅ <b>Готово!</b>\n\n<pre>{html.escape(truncate(result['output'], 3400))}</pre>"
+    else:
+        body = f"❌ <b>Ошибка</b>\n\n<pre>{html.escape(truncate(result['output'], 3400))}</pre>"
+
+    response = header + body
+    if len(response) > 4096:
+        response = response[:4090] + "…</pre>"
+
+    await status_msg.edit_text(response, parse_mode=ParseMode.HTML)
+
+
+async def _update_progress(status_msg: Message, header: str, output: str, elapsed: int) -> None:
+    """Edit the Telegram message with current progress (best-effort)."""
+    minutes, secs = divmod(elapsed, 60)
+    time_str = f"{minutes}м {secs}с" if minutes else f"{secs}с"
+    tail = truncate(output.strip(), 3200)
+    text = (
+        f"{header}"
+        f"🔄 <b>Выполняю…</b> ({time_str})\n\n"
+        f"<pre>{html.escape(tail)}</pre>"
+    )
+    if len(text) > 4096:
+        text = text[:4090] + "…</pre>"
+    try:
+        await status_msg.edit_text(text, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        log.debug(f"Progress update skipped: {e}")
+
+
+async def run_claude(task: str, repo_path: str,
+                     status_msg: Message | None = None,
+                     task_header: str = "",
+                     continue_conversation: bool = False) -> dict:
+    """Run claude -p '<task>' in the given repo directory with live progress."""
+    mode = "continue" if continue_conversation else "new"
+    log.info(f"Claude task ({mode}) in {repo_path}: {task[:100]}…")
 
     cmd = [
         CLAUDE_BIN,
         "-p", task,
         "--output-format", "text",
     ]
+    if continue_conversation:
+        cmd.append("--continue")
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -241,18 +280,39 @@ async def run_claude(task: str, repo_path: str) -> dict:
             env={**os.environ, "CLAUDE_CODE_ENTRYPOINT": "voice-agent-bot"},
         )
 
+        chunks: list[str] = []
+        last_update = time.monotonic()
+        start_time = time.monotonic()
+
+        async def read_stream():
+            nonlocal last_update
+            assert proc.stdout
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                chunks.append(line.decode("utf-8", errors="replace"))
+                now = time.monotonic()
+                if status_msg and (now - last_update) >= PROGRESS_INTERVAL:
+                    last_update = now
+                    elapsed = int(now - start_time)
+                    await _update_progress(
+                        status_msg, task_header,
+                        "".join(chunks), elapsed,
+                    )
+
         try:
-            stdout, _ = await asyncio.wait_for(
-                proc.communicate(), timeout=TASK_TIMEOUT
-            )
+            await asyncio.wait_for(read_stream(), timeout=TASK_TIMEOUT)
+            await proc.wait()
         except asyncio.TimeoutError:
             proc.kill()
             return {
                 "success": False,
-                "output": f"Таймаут ({TASK_TIMEOUT}с). Задача прервана.",
+                "output": f"Таймаут ({TASK_TIMEOUT}с). Задача прервана.\n\n"
+                          + "".join(chunks),
             }
 
-        output = stdout.decode("utf-8", errors="replace")
+        output = "".join(chunks)
         success = proc.returncode == 0
 
         log.info(f"Claude finished: rc={proc.returncode}, output={len(output)} chars")
