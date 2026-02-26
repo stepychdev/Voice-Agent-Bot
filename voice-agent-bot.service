@@ -1,0 +1,26 @@
+# Voice Agent Bot — systemd service template
+# Edit User, WorkingDirectory, ExecStart, and PATH below to match your setup.
+#
+# Install:
+#   sudo cp voice-agent-bot.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now voice-agent-bot
+
+[Unit]
+Description=Voice Agent Telegram Bot
+After=network.target
+
+[Service]
+Type=simple
+# ── Change these to match your system ──
+User=YOUR_USERNAME
+WorkingDirectory=/home/YOUR_USERNAME/voice-agent-bot
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# If Claude Code installed via nvm, add the node path:
+# Environment=PATH=/home/YOUR_USERNAME/.nvm/versions/node/v22.x.x/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/YOUR_USERNAME/voice-agent-bot/venv/bin/python bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
